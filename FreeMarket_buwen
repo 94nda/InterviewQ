@@ -1,0 +1,175 @@
+/**
+Q1:
+
+Take all from InternalTransfers in Q1, completed.
+
+Join InternalTransfers (A) with Account (C).
+Account (C) with Client (G).
+
+Gives the GroupPod of Sender and Receiver.
+
+Filter for sender and receiver where group pods are diff.
+
+Group is SQL keyword, escape with ''.
+**/
+
+SELECT it.*
+FROM InternalTransfers it
+JOIN Account sa ON it.SenderAccountId = sa.AccountId
+JOIN Client sc ON sa.ClientId = sg.GroupId
+JOIN 'Group' sg ON sc.GroupId = sg.GroupId
+JOIN Account ra ON it.ReceiverAccountId = ra.AccountId
+JOIN Client rc ON ra.ClientId = rc.ClientId
+JOIN 'Group' rg ON rc.GroupId = rg.GroupId
+WHERE it.TransferStatus = 'completed'
+AND it.TransferTime >= '2025-01-01'
+AND it.TransferTime < '2025-04-01'
+AND sg.GroupPod <> rg.GroupPod;
+
+
+/**
+Q2:
+
+live clients for 2024. Account.AccountStatus = 'live'
+
+clients in 'gambling'. Client.Veritcal = 'Gambling'.
+
+completed transfers. InternalTransfers.TransferStatus = 'completed'.
+
+exchange using rates.
+**/
+
+WITH live_clients AS (
+    SELECT c.ClientId
+    FROM Client C
+    JOIN Account a ON c.ClientId = a.ClientId
+    WHERE a.AccountStatus = 'live'
+    GROUP BY c.ClientId
+),
+gambling_clients AS (
+    SELECT c.ClientId
+    FROM Client C
+    JOIN live_clients lc ON c.ClientId =lc.ClientId
+    WHERE c.Vertical = 'Gambling'
+)
+SELECT SUM(it.Amt * der.Rate) AS Total_GBP
+FROM InternalTransfers it
+JOIN Account a ON it.SenderAccountId = a.AccountId
+JOIN gambling_clients gc ON a.ClientId = gc.ClientId
+JOIN DailyExchangeRate der ON it.Currency = der.FromCurrency
+AND der.ToCurrency = 'GBP'
+AND DATE(it.TransferTime) = der.Date
+WHERE it.TransferStatus = 'completed'
+AND it.TransferTime >= '2024-01-01'
+AND it.TransferTime < '2025-01-01';
+
+/**
+Q3:
+
+Sender (InternalTransfers) <-> Account <-> Client
+group by vertical
+
+if a transfer failed, does not comtribute to the avg.
+
+6 months
+
+moving avg of 7 days.
+
+create per day per vertical sum. 
+then look at current and previous 6 rows to get 7 days. avg.
+**/
+
+WITH base AS (
+    SELECT 
+        DATE(it.TransferTime) AS transfer_date,
+        c.Vertical AS sender_vertical,
+        SUM(it.Amt) AS day_amt
+    FROM InternalTransfers it
+    JOIN Account a ON it.SenderAccountId = a.AccountId
+    JOIN Client c ON a.ClientId = c.ClientId
+    WHERE it.TransferStatus = 'completed'
+    AND it.TransferTime >= CURRENT_DATE - INTERVAL '6 months' /** duckdb syntax **/
+    GROUP BY DATE(it.TransferTime), c.Vertical
+)
+SELECT
+    transfer_date,
+    sender_vertical,
+    AVG(daily_amount) OVER (
+        PARTITION BY sender_vertical
+        ORDER BY transfer_date
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ) AS moving_avg
+FROM base
+ORDER BY sender_vertical, transfer_date;
+
+
+/**
+Q4.1:
+
+Bronze layer.
+
+Store raw json as-is in places like Blob or S3.
+Partition by ingestion date (depending on ingestion pattern).
+
+Silver layer.
+
+Basic processing - 
+
+Parse JSON into structured schema.
+Flatten nests.
+Standardising column names.
+Data type conversion/formatting.
+Add in metadata such as source systems, ingestion time, keys etc
+Remove special characters.
+
+Gold layer.
+
+Analytics/business models.
+
+Data/tables in silver layer transformed into data models that are used for analytics.
+This is where most of the business logic/modelling happens.
+
+
+Q4.2:
+
+Schema Evolution:
+
+Bronze layer keep raw data, no schema enforcement.
+Silver layer:
+- schema registry like Confluent
+- schema evolution in delta lake and spark by setting mergeSchema = True.
+- use config driven (json/yaml) schema so that schema changes can be made easily
+- Databricks DLT handles schema evolution automatically (except data type changes, which need to be manually handled) since schema is not inferred from query definition (by SELECT).
+
+Q5:
+
+Bronze.
+
+Ingestion should be append only. This allows for data to be kept for backup/replay/audit, but does not duplicate.
+Auto Loader (databricks) and alikes should be used to ingest files.
+Paritioning by date allows for easy incrementing.
+Filenames/data containing ingestion timestamp allows for incremental filteration.
+Schema detection to either fail gracefully or automatically handle schema changes.
+
+Silver.
+
+read new data by looking at the ingestion timestamp (against the last ingestion timestamp)
+
+de-deuplicate the incoming data.
+
+If DLT (databricks), then schema evolution is automatic (except for data type changes).
+Schema is inferred when the data is queried (SELECT).
+
+Q6:
+
+- row counts: this could be counting the number of rows in a file, or after group by
+- total row counts for given tables
+- comparing with historic baselines
+- check that data is 'fresh' by look at the timestamp of newly loaded data (if null then might indicate pipeline failure)
+- null checks
+- schema validation to ensure the right data has been loaded
+- logs/audit trails of rejected data files
+- counts grouped by load date. usually there are patterns for each day/date. if there are unusual spikes/lows, it's an indication of issues.
+
+- source vs bronze tier counts
+- bronze vs silver tier counts
